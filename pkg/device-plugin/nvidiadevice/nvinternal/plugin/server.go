@@ -76,14 +76,10 @@ const (
 )
 
 const (
-	LibNvshareHostPath          = "/usr/local/nvshare/libnvshare.so"
-	LibNvshareContainerPath     = "/usr/lib/nvshare/libnvshare.so"
-	SocketHostPath              = "/usr/local/nvshare/scheduler.sock"
-	SocketContainerPath         = "/var/run/nvshare/scheduler.sock"
-	NvshareVirtualDevicesEnvVar = "NVSHARE_VIRTUAL_DEVICES"
-	NvidiaDevicesEnvVar         = "NVIDIA_VISIBLE_DEVICES"
-	NvidiaExposeMountDir        = "/var/run/nvidia-container-devices"
-	NvidiaExposeMountHostPath   = "/dev/null"
+	NvshareHostDir          = "/usr/local/nvshare"
+	NvshareContainerDir     = "/var/run/nvshare"
+	LibNvshareContainerPath = NvshareContainerDir + "/libnvshare.so"
+	NvidiaDevicesEnvVar     = "NVIDIA_VISIBLE_DEVICES"
 )
 
 var (
@@ -580,33 +576,26 @@ func (plugin *NvidiaDevicePlugin) Allocate(ctx context.Context, reqs *kubeletdev
 				envsMap = make(map[string]string)
 				envsMap[NvidiaDevicesEnvVar] = strings.Join(uuids, ",")
 
-				envsMap["LD_PRELOAD"] = LibNvshareContainerPath
+				ldPreloadLib := LibNvshareContainerPath
+				if util.GetNVShareLibVersion() != "" {
+					ldPreloadLib = LibNvshareContainerPath + "." + util.GetNVShareLibVersion()
+				}
+				envsMap["LD_PRELOAD"] = ldPreloadLib
+
 				if current.Annotations[util.GetNVShareSingleOverSub()] == "true" {
 					envsMap["NVSHARE_ENABLE_SINGLE_OVERSUB"] = "1"
 				}
 
 				response.Envs = envsMap
 
-				var mounts []*kubeletdevicepluginv1beta1.Mount
-				nvShareLibHostPath := LibNvshareHostPath
-				if util.GetNVShareLibVersion() != "" {
-					nvShareLibHostPath = LibNvshareHostPath + "." + util.GetNVShareLibVersion()
+				response.Mounts = []*kubeletdevicepluginv1beta1.Mount{
+					&kubeletdevicepluginv1beta1.Mount{
+						HostPath:      NvshareHostDir,
+						ContainerPath: NvshareContainerDir,
+						ReadOnly:      true,
+					},
 				}
-				mount := &kubeletdevicepluginv1beta1.Mount{
-					HostPath:      nvShareLibHostPath,
-					ContainerPath: LibNvshareContainerPath,
-					ReadOnly:      true,
-				}
-				mounts = append(mounts, mount)
-				/* Mount scheduler socket */
-				mount = &kubeletdevicepluginv1beta1.Mount{
-					HostPath:      SocketHostPath,
-					ContainerPath: SocketContainerPath,
-					ReadOnly:      true,
-				}
-				mounts = append(mounts, mount)
 
-				response.Mounts = mounts
 				responses.ContainerResponses = append(responses.ContainerResponses, response)
 
 				klog.Infoln("Allocate Response", responses.ContainerResponses)

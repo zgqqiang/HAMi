@@ -139,6 +139,28 @@ type NodeDefaultConfig struct {
 	LogLevel *LibCudaLogLevel `yaml:"libCudaLogLevel" json:"libcudaloglevel"`
 
 	NVShare bool `yaml:"nvShare" json:"nvShare,omitempty"`
+	// NVShareGPUs 指定允许 nvshare 超卖的 GPU，元素可为 GPU UUID 或卡索引（如 "0","1","2"），为空时保持默认行为仅允许卡0
+	NVShareGPUs []string `yaml:"nvShareGPUs" json:"nvShareGPUs,omitempty"`
+}
+
+// isNVShareGPU 判断一张卡（UUID 或索引）是否允许 nvshare 超卖。
+// NVShareGPUs 为空时保持原有默认行为，仅卡0 允许。
+func (c *NodeDefaultConfig) isNVShareGPU(uuid string, index uint) bool {
+	if c == nil || !c.NVShare {
+		return false
+	}
+	if len(c.NVShareGPUs) == 0 {
+		return index == 0
+	}
+	for _, g := range c.NVShareGPUs {
+		if g == uuid {
+			return true
+		}
+		if idx, err := strconv.Atoi(g); err == nil && uint(idx) == index {
+			return true
+		}
+	}
+	return false
 }
 
 type FilterDevice struct {
@@ -845,10 +867,11 @@ func (nv *NvidiaGPUDevices) Fit(devices []*device.DeviceUsage, request device.Co
 	var (
 		nodeNVShareEnable bool
 		nodeName          string
+		nodeConfig        *NodeDefaultConfig
 	)
 	if nodeInfo != nil && nodeInfo.Node != nil && nodeConfigs != nil {
 		nodeName = nodeInfo.Node.Name
-		nodeConfig := nodeConfigsByName[nodeName]
+		nodeConfig = nodeConfigsByName[nodeName]
 		nodeNVShareEnable = nodeConfig != nil && nodeConfig.NVShare
 	}
 
@@ -857,7 +880,7 @@ func (nv *NvidiaGPUDevices) Fit(devices []*device.DeviceUsage, request device.Co
 	for i := len(devices) - 1; i >= 0; i-- {
 		dev := devices[i]
 
-		// 只能卡0
+		// 只允许 nvshare 配置的卡
 		if podNVShareEnable {
 			if !nodeNVShareEnable {
 				reason["NVShareNodeDisabled"]++
@@ -867,7 +890,11 @@ func (nv *NvidiaGPUDevices) Fit(devices []*device.DeviceUsage, request device.Co
 				continue
 			}
 
-			if dev.Index != 0 {
+			if nodeConfig == nil || !nodeConfig.isNVShareGPU(dev.ID, dev.Index) {
+				reason["NVShareCardNotAllowed"]++
+				klog.V(5).InfoS("skipping device: device not in nvshare gpu list",
+					"pod", klog.KObj(pod), "node", nodeName,
+					"device", dev.ID, "deviceIndex", dev.Index)
 				continue
 			}
 		}
@@ -913,49 +940,51 @@ func (nv *NvidiaGPUDevices) Fit(devices []*device.DeviceUsage, request device.Co
 			continue
 		}
 
-		if k.Coresreq > 100 {
-			klog.ErrorS(nil, "core limit can't exceed 100", "pod", klog.KObj(pod), "device", dev.ID)
-			k.Coresreq = 100
-			//return false, tmpDevs
-		}
-		if k.Memreq > 0 {
-			memreq = k.Memreq
-		}
-		if k.MemPercentagereq != 101 && k.Memreq == 0 {
-			//This incurs an issue
-			memreq = dev.Totalmem * k.MemPercentagereq / 100
-		}
-		if !fitQuota(tmpDevs, allocated, pod.Namespace, int64(memreq), int64(k.Coresreq)) {
-			reason[common.ResourceQuotaNotFit]++
-			klog.V(3).InfoS(common.ResourceQuotaNotFit, "pod", pod.Name, "memreq", memreq, "coresreq", k.Coresreq)
-			continue
-		}
-		if dev.Totalmem-dev.Usedmem < memreq {
-			reason[common.CardInsufficientMemory]++
-			klog.V(5).InfoS(common.CardInsufficientMemory, "pod", klog.KObj(pod), "device", dev.ID, "device index", i, "device total memory", dev.Totalmem, "device used memory", dev.Usedmem, "request memory", memreq)
-			continue
-		}
-		if dev.Totalcore-dev.Usedcores < k.Coresreq {
-			reason[common.CardInsufficientCore]++
-			klog.V(5).InfoS(common.CardInsufficientCore, "pod", klog.KObj(pod), "device", dev.ID, "device index", i, "device total core", dev.Totalcore, "device used core", dev.Usedcores, "request cores", k.Coresreq)
-			continue
-		}
-		// Coresreq=100 indicates it want this card exclusively
-		if dev.Totalcore == 100 && k.Coresreq == 100 && dev.Used > 0 {
-			reason[common.ExclusiveDeviceAllocateConflict]++
-			klog.V(5).InfoS(common.ExclusiveDeviceAllocateConflict, "pod", klog.KObj(pod), "device", dev.ID, "device index", i, "used", dev.Used)
-			continue
-		}
-		// You can't allocate core=0 job to an already full GPU
-		if dev.Totalcore != 0 && dev.Usedcores == dev.Totalcore && k.Coresreq == 0 {
-			reason[common.CardComputeUnitsExhausted]++
-			klog.V(5).InfoS(common.CardComputeUnitsExhausted, "pod", klog.KObj(pod), "device", dev.ID, "device index", i)
-			continue
-		}
-		if !nv.CustomFilterRule(allocated, request, tmpDevs[k.Type], dev) {
-			reason[common.CardNotFoundCustomFilterRule]++
-			klog.V(5).InfoS(common.CardNotFoundCustomFilterRule, "pod", klog.KObj(pod), "device", dev.ID, "device index", i)
-			continue
+		if !podNVShareEnable {
+			if k.Coresreq > 100 {
+				klog.ErrorS(nil, "core limit can't exceed 100", "pod", klog.KObj(pod), "device", dev.ID)
+				k.Coresreq = 100
+				//return false, tmpDevs
+			}
+			if k.Memreq > 0 {
+				memreq = k.Memreq
+			}
+			if k.MemPercentagereq != 101 && k.Memreq == 0 {
+				//This incurs an issue
+				memreq = dev.Totalmem * k.MemPercentagereq / 100
+			}
+			if !fitQuota(tmpDevs, allocated, pod.Namespace, int64(memreq), int64(k.Coresreq)) {
+				reason[common.ResourceQuotaNotFit]++
+				klog.V(3).InfoS(common.ResourceQuotaNotFit, "pod", pod.Name, "memreq", memreq, "coresreq", k.Coresreq)
+				continue
+			}
+			if dev.Totalmem-dev.Usedmem < memreq {
+				reason[common.CardInsufficientMemory]++
+				klog.V(5).InfoS(common.CardInsufficientMemory, "pod", klog.KObj(pod), "device", dev.ID, "device index", i, "device total memory", dev.Totalmem, "device used memory", dev.Usedmem, "request memory", memreq)
+				continue
+			}
+			if dev.Totalcore-dev.Usedcores < k.Coresreq {
+				reason[common.CardInsufficientCore]++
+				klog.V(5).InfoS(common.CardInsufficientCore, "pod", klog.KObj(pod), "device", dev.ID, "device index", i, "device total core", dev.Totalcore, "device used core", dev.Usedcores, "request cores", k.Coresreq)
+				continue
+			}
+			// Coresreq=100 indicates it want this card exclusively
+			if dev.Totalcore == 100 && k.Coresreq == 100 && dev.Used > 0 {
+				reason[common.ExclusiveDeviceAllocateConflict]++
+				klog.V(5).InfoS(common.ExclusiveDeviceAllocateConflict, "pod", klog.KObj(pod), "device", dev.ID, "device index", i, "used", dev.Used)
+				continue
+			}
+			// You can't allocate core=0 job to an already full GPU
+			if dev.Totalcore != 0 && dev.Usedcores == dev.Totalcore && k.Coresreq == 0 {
+				reason[common.CardComputeUnitsExhausted]++
+				klog.V(5).InfoS(common.CardComputeUnitsExhausted, "pod", klog.KObj(pod), "device", dev.ID, "device index", i)
+				continue
+			}
+			if !nv.CustomFilterRule(allocated, request, tmpDevs[k.Type], dev) {
+				reason[common.CardNotFoundCustomFilterRule]++
+				klog.V(5).InfoS(common.CardNotFoundCustomFilterRule, "pod", klog.KObj(pod), "device", dev.ID, "device index", i)
+				continue
+			}
 		}
 
 		if k.Nums > 0 {

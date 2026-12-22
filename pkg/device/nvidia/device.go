@@ -940,19 +940,20 @@ func (nv *NvidiaGPUDevices) Fit(devices []*device.DeviceUsage, request device.Co
 			continue
 		}
 
+		if k.Coresreq > 100 {
+			klog.ErrorS(nil, "core limit can't exceed 100", "pod", klog.KObj(pod), "device", dev.ID)
+			k.Coresreq = 100
+			//return false, tmpDevs
+		}
+		if k.Memreq > 0 {
+			memreq = k.Memreq
+		}
+		if k.MemPercentagereq != 101 && k.Memreq == 0 {
+			//This incurs an issue
+			memreq = dev.Totalmem * k.MemPercentagereq / 100
+		}
+
 		if !podNVShareEnable {
-			if k.Coresreq > 100 {
-				klog.ErrorS(nil, "core limit can't exceed 100", "pod", klog.KObj(pod), "device", dev.ID)
-				k.Coresreq = 100
-				//return false, tmpDevs
-			}
-			if k.Memreq > 0 {
-				memreq = k.Memreq
-			}
-			if k.MemPercentagereq != 101 && k.Memreq == 0 {
-				//This incurs an issue
-				memreq = dev.Totalmem * k.MemPercentagereq / 100
-			}
 			if !fitQuota(tmpDevs, allocated, pod.Namespace, int64(memreq), int64(k.Coresreq)) {
 				reason[common.ResourceQuotaNotFit]++
 				klog.V(3).InfoS(common.ResourceQuotaNotFit, "pod", pod.Name, "memreq", memreq, "coresreq", k.Coresreq)
